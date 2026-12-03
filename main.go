@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -33,29 +32,32 @@ func main() {
 	switch subCmd {
 	case "ingest":
 		if len(subArgs) < 1 {
-			fmt.Println("用法: rag ingest <文件或目录>")
+			fmt.Println("用法: rag-cli ingest <文件或目录>")
 			os.Exit(1)
 		}
 		runIngest(subArgs[0], cfg)
 	case "ask":
 		if len(subArgs) < 1 {
-			fmt.Println("用法: rag ask \"你的问题\" [--source 文件名]")
+			fmt.Println("用法: rag-cli ask \"你的问题\" [--source 文件名] [--topk N]")
 			os.Exit(1)
 		}
-		// 解析 --source 过滤
-		sourceFilter := ""
-		var questionParts []string
-		for _, a := range subArgs {
-			if a == "--source" {
-				continue
-			}
-			if len(questionParts) > 0 && questionParts[len(questionParts)-1] == "--source" {
-				sourceFilter = a
-				continue
-			}
-			questionParts = append(questionParts, a)
+		question, sourceFilter, topK, err := parseQueryFlags(subArgs, cfg.TopK)
+		if err != nil {
+			fmt.Println("参数错误:", err)
+			os.Exit(1)
 		}
-		runAsk(strings.Join(questionParts, " "), sourceFilter, cfg)
+		runAsk(question, sourceFilter, topK, cfg)
+	case "search":
+		if len(subArgs) < 1 {
+			fmt.Println("用法: rag-cli search \"你的问题\" [--source 文件名] [--topk N]")
+			os.Exit(1)
+		}
+		question, sourceFilter, topK, err := parseQueryFlags(subArgs, cfg.TopK)
+		if err != nil {
+			fmt.Println("参数错误:", err)
+			os.Exit(1)
+		}
+		runSearch(question, sourceFilter, topK, cfg)
 	default:
 		printUsage()
 	}
@@ -122,9 +124,10 @@ func printUsage() {
   QDRANT_COLLECTION 集合名 (默认 rag_knowledge)
 
 用法:
-  rag [--qdrant] ingest <文件或目录>   导入知识库（目录批量导入 .md/.txt）
-  rag [--qdrant] ask "<问题>"          基于知识库提问
-  rag [--qdrant] ask "<问题>" --source notes.md   按文件名过滤`)
+  rag-cli [--qdrant] ingest <文件或目录>   导入知识库（目录批量导入 .md/.txt/.pdf）
+  rag-cli [--qdrant] search "<问题>"       只检索并打印片段与分数，不调 LLM
+  rag-cli [--qdrant] ask "<问题>"          基于知识库提问
+  rag-cli [--qdrant] ask "<问题>" --source notes.md --topk 5   按文件名过滤、调整召回条数`)
 }
 
 // collectFiles 收集目录下所有 .md/.txt 文件
@@ -233,10 +236,10 @@ func ingestQdrant(chunks []Chunk, cfg *config) {
 			ID:     existing + i,
 			Vector: c.Vector,
 			Payload: map[string]interface{}{
-				"source":    c.Source,
-				"text":      c.Text,
-				"chunk_id":  c.ID,
-				"tokens":    c.Tokens,
+				"source":   c.Source,
+				"text":     c.Text,
+				"chunk_id": c.ID,
+				"tokens":   c.Tokens,
 			},
 		}
 	}
@@ -265,7 +268,59 @@ func ingestJSON(chunks []Chunk, cfg *config) {
 	fmt.Printf("完成: 共 %d 段向量已存入 %s\n", len(idx.Chunks), cfg.IndexFile)
 }
 
-func runAsk(question, sourceFilter string, cfg *config) {
+// runSearch 只做检索并把片段打印出来，不调用 LLM，用于验证知识库召回
+func runSearch(question, sourceFilter string, topK int, cfg *config) {
+	var qVec []float32
+	if cfg.LocalEmbed {
+		qVec = localEmbed(question, 256)
+	} else {
+		var err error
+		qVec, err = embed(question, cfg.BaseURL, cfg.APIKey, cfg.EmbedModel)
+		if err != nil {
+			fmt.Println("问题 embedding 失败:", err)
+			os.Exit(1)
+		}
+	}
+
+	if cfg.UseQdrant {
+		qc := NewQdrantClient(cfg.QdrantURL)
+		results, err := qc.Search(cfg.Collection, qVec, topK, sourceFilter)
+		if err != nil {
+			fmt.Println("Qdrant 搜索失败:", err)
+			os.Exit(1)
+		}
+		if len(results) == 0 {
+			fmt.Println("未检索到相关片段")
+			return
+		}
+		scored := make([]scoredChunk, 0, len(results))
+		for _, r := range results {
+			source, _ := r.Payload["source"].(string)
+			text, _ := r.Payload["text"].(string)
+			chunkID, _ := r.Payload["chunk_id"].(float64)
+			scored = append(scored, scoredChunk{
+				Chunk: Chunk{ID: int(chunkID), Source: source, Text: text},
+				Score: r.Score,
+			})
+		}
+		fmt.Print(formatSearchResults(scored, "Qdrant"))
+		return
+	}
+
+	idx := loadIndex(cfg.IndexFile)
+	if len(idx.Chunks) == 0 {
+		fmt.Println("知识库为空，先运行 rag-cli ingest <文件>")
+		os.Exit(1)
+	}
+	results := retrieveResults(idx, qVec, sourceFilter, topK)
+	if len(results) == 0 {
+		fmt.Println("未检索到相关片段")
+		return
+	}
+	fmt.Print(formatSearchResults(results, "本地JSON"))
+}
+
+func runAsk(question, sourceFilter string, topK int, cfg *config) {
 	// 问题 embedding
 	var qVec []float32
 	if cfg.LocalEmbed {
@@ -283,7 +338,7 @@ func runAsk(question, sourceFilter string, cfg *config) {
 
 	if cfg.UseQdrant {
 		qc := NewQdrantClient(cfg.QdrantURL)
-		results, err := qc.Search(cfg.Collection, qVec, cfg.TopK, sourceFilter)
+		results, err := qc.Search(cfg.Collection, qVec, topK, sourceFilter)
 		if err != nil {
 			fmt.Println("Qdrant 搜索失败:", err)
 			os.Exit(1)
@@ -302,33 +357,18 @@ func runAsk(question, sourceFilter string, cfg *config) {
 	} else {
 		idx := loadIndex(cfg.IndexFile)
 		if len(idx.Chunks) == 0 {
-			fmt.Println("知识库为空，先运行 rag ingest <文件>")
+			fmt.Println("知识库为空，先运行 rag-cli ingest <文件>")
 			os.Exit(1)
 		}
-		type scored struct {
-			chunk Chunk
-			score float32
-		}
-		var scores []scored
-		for _, c := range idx.Chunks {
-			if sourceFilter != "" && c.Source != sourceFilter {
-				continue
-			}
-			scores = append(scores, scored{chunk: c, score: cosineSimilarity(qVec, c.Vector)})
-		}
-		sort.Slice(scores, func(i, j int) bool { return scores[i].score > scores[j].score })
-		k := cfg.TopK
-		if k > len(scores) {
-			k = len(scores)
-		}
-		if k == 0 {
+		results := retrieveResults(idx, qVec, sourceFilter, topK)
+		if len(results) == 0 {
 			fmt.Println("未检索到相关片段")
 			os.Exit(0)
 		}
-		fmt.Printf("=== 检索到 Top-%d 片段 (本地JSON) ===\n", k)
-		for i := 0; i < k; i++ {
-			fmt.Printf("[score=%.3f] %s\n", scores[i].score, scores[i].chunk.Source)
-			context += fmt.Sprintf("--- 片段%d (来自 %s) ---\n%s\n\n", i+1, scores[i].chunk.Source, scores[i].chunk.Text)
+		fmt.Printf("=== 检索到 Top-%d 片段 (本地JSON) ===\n", len(results))
+		for i, r := range results {
+			fmt.Printf("[score=%.3f] %s\n", r.Score, r.Chunk.Source)
+			context += fmt.Sprintf("--- 片段%d (来自 %s) ---\n%s\n\n", i+1, r.Chunk.Source, r.Chunk.Text)
 		}
 	}
 

@@ -53,9 +53,20 @@ export RAG_API_KEY="sk-xxx"
 # 基础问答
 ./rag-cli --local --qdrant ask "context 怎么取消 goroutine？"
 
-# 按文件名过滤检索
-./rag-cli --local --qdrant ask "超时怎么设？" --source notes.md
+# 按文件名过滤检索、返回 Top-5 片段
+./rag-cli --local --qdrant ask "超时怎么设？" --source notes.md --topk 5
 ```
+
+### 5. 只查检索（不调用 LLM）
+
+导入后想确认「这条问题到底命中了哪些片段、分数多少」，用 `search`。它只做 embedding + 检索，不花 LLM token，`--local` 下完全离线：
+
+```bash
+./rag-cli --local search "超时怎么设？"
+./rag-cli --local search "超时怎么设？" --source notes.md --topk 5
+```
+
+输出每个片段的相似度分数、来源文件与片段编号，用来判断是切片问题还是资料缺失。
 
 ## 命令行参数
 
@@ -64,8 +75,10 @@ export RAG_API_KEY="sk-xxx"
 | `--local` | 使用本地哈希 embedding（256维，不需要 Embedding API） |
 | `--qdrant` | 使用 Qdrant 向量数据库（默认 JSON 文件存储） |
 | `ingest <路径>` | 导入文件或目录 |
+| `search "<问题>"` | 只检索并打印片段与分数，不调用 LLM |
 | `ask "<问题>"` | 基于知识库提问 |
-| `--source <文件名>` | 按文件名过滤检索范围 |
+| `--source <文件名>` | 按来源文件名过滤检索范围（`ask`/`search` 通用） |
+| `--topk <N>` | 返回片段条数，默认 3（`ask`/`search` 通用） |
 
 ## 环境变量
 
@@ -84,6 +97,7 @@ export RAG_API_KEY="sk-xxx"
 - **双后端存储**：Qdrant（生产）/ JSON 文件（轻量）
 - **多格式支持**：Markdown、TXT、PDF（`ledongthuc/pdf`）
 - **智能切片**：按段落和句子边界切分，单句超长时强制按字符上限切分，重叠 80 字符保留上下文
+- **检索与生成解耦**：`search` 子命令只跑 embedding + 相似度，不调用 LLM，可离线核对召回质量并调整 `--topk`
 - **重复导入缓存**：记录文件修改时间，未变化的自动跳过
 - **SSE 流式输出**：逐 token 打印 LLM 回答
 - **批量导入**：目录遍历，自动识别 .md/.txt/.markdown
