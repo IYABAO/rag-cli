@@ -64,6 +64,7 @@ export RAG_API_KEY="sk-xxx"
 ```bash
 ./rag-cli --local search "超时怎么设？"
 ./rag-cli --local search "超时怎么设？" --source notes.md --topk 5
+./rag-cli --local search "超时怎么设？" --threshold 0.5
 ```
 
 输出每个片段的相似度分数、来源文件与片段编号，用来判断是切片问题还是资料缺失。
@@ -79,6 +80,7 @@ export RAG_API_KEY="sk-xxx"
 | `ask "<问题>"` | 基于知识库提问 |
 | `--source <文件名>` | 按来源文件名过滤检索范围（`ask`/`search` 通用） |
 | `--topk <N>` | 返回片段条数，默认 3（`ask`/`search` 通用） |
+| `--threshold <0.0-1.0>` | 只保留相似度不低于阈值的片段，默认 `0.0` 不启用下限（`ask`/`search` 通用） |
 
 ## 环境变量
 

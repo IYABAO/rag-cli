@@ -6,7 +6,7 @@ import (
 )
 
 func TestParseQueryFlagsKeepsSourceOutOfQuestion(t *testing.T) {
-	q, source, topK, err := parseQueryFlags([]string{"超时怎么设？", "--source", "notes.md"}, 3)
+	q, source, topK, threshold, err := parseQueryFlags([]string{"超时怎么设？", "--source", "notes.md"}, 3, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -19,10 +19,13 @@ func TestParseQueryFlagsKeepsSourceOutOfQuestion(t *testing.T) {
 	if topK != 3 {
 		t.Fatalf("topK = %d, want default 3", topK)
 	}
+	if threshold != 0 {
+		t.Fatalf("threshold = %v, want default 0", threshold)
+	}
 }
 
 func TestParseQueryFlagsTopK(t *testing.T) {
-	q, _, topK, err := parseQueryFlags([]string{"goroutine 取消", "--topk", "5"}, 3)
+	q, _, topK, _, err := parseQueryFlags([]string{"goroutine 取消", "--topk", "5"}, 3, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -38,19 +41,60 @@ func TestParseQueryFlagsRejectsBadTopK(t *testing.T) {
 		{"问题", "--topk"},
 		{"问题", "--source"},
 	} {
-		if _, _, _, err := parseQueryFlags(args, 3); err == nil {
+		if _, _, _, _, err := parseQueryFlags(args, 3, 0); err == nil {
 			t.Fatalf("args %v should be rejected", args)
 		}
 	}
 }
 
 func TestParseQueryFlagsJoinsMultipleWords(t *testing.T) {
-	q, _, _, err := parseQueryFlags([]string{"context", "怎么取消", "goroutine？"}, 3)
+	q, _, _, _, err := parseQueryFlags([]string{"context", "怎么取消", "goroutine？"}, 3, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if q != "context 怎么取消 goroutine？" {
 		t.Fatalf("question = %q", q)
+	}
+}
+
+func TestParseQueryFlagsThreshold(t *testing.T) {
+	q, _, _, threshold, err := parseQueryFlags([]string{"context 取消", "--threshold", "0.5"}, 3, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if q != "context 取消" {
+		t.Fatalf("question = %q", q)
+	}
+	if threshold != 0.5 {
+		t.Fatalf("threshold = %v, want 0.5", threshold)
+	}
+}
+
+func TestParseQueryFlagsRejectsBadThreshold(t *testing.T) {
+	for _, args := range [][]string{
+		{"问题", "--threshold", "abc"},
+		{"问题", "--threshold", "-0.1"},
+		{"问题", "--threshold", "1.5"},
+		{"问题", "--threshold"},
+	} {
+		if _, _, _, _, err := parseQueryFlags(args, 3, 0); err == nil {
+			t.Fatalf("args %v should be rejected", args)
+		}
+	}
+}
+
+func TestFilterByThresholdKeepsOnlyQualified(t *testing.T) {
+	results := []scoredChunk{
+		{Chunk: Chunk{ID: 0, Source: "a.md", Text: "高相关"}, Score: 0.8},
+		{Chunk: Chunk{ID: 1, Source: "b.md", Text: "中相关"}, Score: 0.4},
+		{Chunk: Chunk{ID: 2, Source: "c.md", Text: "低相关"}, Score: 0.2},
+	}
+	got := filterByThreshold(results, 0.5)
+	if len(got) != 1 {
+		t.Fatalf("len = %d, want 1", len(got))
+	}
+	if got[0].Chunk.Text != "高相关" || got[0].Score != 0.8 {
+		t.Fatalf("unexpected result: %+v", got[0])
 	}
 }
 

@@ -41,23 +41,23 @@ func main() {
 			fmt.Println("用法: rag-cli ask \"你的问题\" [--source 文件名] [--topk N]")
 			os.Exit(1)
 		}
-		question, sourceFilter, topK, err := parseQueryFlags(subArgs, cfg.TopK)
+		question, sourceFilter, topK, threshold, err := parseQueryFlags(subArgs, cfg.TopK, 0)
 		if err != nil {
 			fmt.Println("参数错误:", err)
 			os.Exit(1)
 		}
-		runAsk(question, sourceFilter, topK, cfg)
+		runAsk(question, sourceFilter, topK, threshold, cfg)
 	case "search":
 		if len(subArgs) < 1 {
 			fmt.Println("用法: rag-cli search \"你的问题\" [--source 文件名] [--topk N]")
 			os.Exit(1)
 		}
-		question, sourceFilter, topK, err := parseQueryFlags(subArgs, cfg.TopK)
+		question, sourceFilter, topK, threshold, err := parseQueryFlags(subArgs, cfg.TopK, 0)
 		if err != nil {
 			fmt.Println("参数错误:", err)
 			os.Exit(1)
 		}
-		runSearch(question, sourceFilter, topK, cfg)
+		runSearch(question, sourceFilter, topK, threshold, cfg)
 	default:
 		printUsage()
 	}
@@ -127,7 +127,8 @@ func printUsage() {
   rag-cli [--qdrant] ingest <文件或目录>   导入知识库（目录批量导入 .md/.txt/.pdf）
   rag-cli [--qdrant] search "<问题>"       只检索并打印片段与分数，不调 LLM
   rag-cli [--qdrant] ask "<问题>"          基于知识库提问
-  rag-cli [--qdrant] ask "<问题>" --source notes.md --topk 5   按文件名过滤、调整召回条数`)
+  rag-cli [--qdrant] ask "<问题>" --source notes.md --topk 5   按文件名过滤、调整召回条数
+  rag-cli [--qdrant] search "<问题>" --threshold 0.5          只保留相似度不低于 0.5 的片段`)
 }
 
 // collectFiles 收集目录下所有 .md/.txt 文件
@@ -269,7 +270,7 @@ func ingestJSON(chunks []Chunk, cfg *config) {
 }
 
 // runSearch 只做检索并把片段打印出来，不调用 LLM，用于验证知识库召回
-func runSearch(question, sourceFilter string, topK int, cfg *config) {
+func runSearch(question, sourceFilter string, topK int, threshold float32, cfg *config) {
 	var qVec []float32
 	if cfg.LocalEmbed {
 		qVec = localEmbed(question, 256)
@@ -303,6 +304,7 @@ func runSearch(question, sourceFilter string, topK int, cfg *config) {
 				Score: r.Score,
 			})
 		}
+		scored = filterByThreshold(scored, threshold)
 		fmt.Print(formatSearchResults(scored, "Qdrant"))
 		return
 	}
@@ -313,6 +315,7 @@ func runSearch(question, sourceFilter string, topK int, cfg *config) {
 		os.Exit(1)
 	}
 	results := retrieveResults(idx, qVec, sourceFilter, topK)
+	results = filterByThreshold(results, threshold)
 	if len(results) == 0 {
 		fmt.Println("未检索到相关片段")
 		return
@@ -320,7 +323,7 @@ func runSearch(question, sourceFilter string, topK int, cfg *config) {
 	fmt.Print(formatSearchResults(results, "本地JSON"))
 }
 
-func runAsk(question, sourceFilter string, topK int, cfg *config) {
+func runAsk(question, sourceFilter string, topK int, threshold float32, cfg *config) {
 	// 问题 embedding
 	var qVec []float32
 	if cfg.LocalEmbed {
@@ -343,16 +346,24 @@ func runAsk(question, sourceFilter string, topK int, cfg *config) {
 			fmt.Println("Qdrant 搜索失败:", err)
 			os.Exit(1)
 		}
-		if len(results) == 0 {
+		scored := make([]scoredChunk, 0, len(results))
+		for _, r := range results {
+			source, _ := r.Payload["source"].(string)
+			text, _ := r.Payload["text"].(string)
+			scored = append(scored, scoredChunk{
+				Chunk: Chunk{ID: r.ID, Source: source, Text: text},
+				Score: r.Score,
+			})
+		}
+		scored = filterByThreshold(scored, threshold)
+		if len(scored) == 0 {
 			fmt.Println("未检索到相关片段")
 			os.Exit(0)
 		}
-		fmt.Printf("=== 检索到 Top-%d 片段 (Qdrant) ===\n", len(results))
-		for i, r := range results {
-			source, _ := r.Payload["source"].(string)
-			text, _ := r.Payload["text"].(string)
-			fmt.Printf("[score=%.3f] %s\n", r.Score, source)
-			context += fmt.Sprintf("--- 片段%d (来自 %s) ---\n%s\n\n", i+1, source, text)
+		fmt.Printf("=== 检索到 Top-%d 片段 (Qdrant) ===\n", len(scored))
+		for i, r := range scored {
+			fmt.Printf("[score=%.3f] %s\n", r.Score, r.Chunk.Source)
+			context += fmt.Sprintf("--- 片段%d (来自 %s) ---\n%s\n\n", i+1, r.Chunk.Source, r.Chunk.Text)
 		}
 	} else {
 		idx := loadIndex(cfg.IndexFile)
@@ -361,6 +372,7 @@ func runAsk(question, sourceFilter string, topK int, cfg *config) {
 			os.Exit(1)
 		}
 		results := retrieveResults(idx, qVec, sourceFilter, topK)
+		results = filterByThreshold(results, threshold)
 		if len(results) == 0 {
 			fmt.Println("未检索到相关片段")
 			os.Exit(0)
