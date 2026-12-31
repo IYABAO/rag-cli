@@ -68,3 +68,17 @@ func (l *importLog) markImported(path string, chunks int) {
 func (l *importLog) summary() string {
 	return fmt.Sprintf("已缓存 %d 个文件", len(l.Files))
 }
+
+// changedFile 记录本次运行中成功读取并切片的文件，供向量写入成功后统一记账。
+type changedFile struct {
+	path   string
+	chunks int
+}
+
+// commitImportLog 在 embedding 与索引写入全部成功后调用，
+// 避免「缓存已标记导入、实际写入失败」导致下次运行永久跳过该文件。
+func commitImportLog(l *importLog, changed []changedFile) {
+	for _, cf := range changed {
+		l.markImported(cf.path, cf.chunks)
+	}
+}

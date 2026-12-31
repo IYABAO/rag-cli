@@ -166,8 +166,9 @@ func runIngest(path string, cfg *config) {
 	log := loadImportLog("import_log.json")
 	fmt.Println(log.summary())
 
-	// 收集所有切片
+	// 收集所有切片；缓存记账延迟到 embedding 与索引写入成功之后
 	var allChunks []Chunk
+	var changed []changedFile
 	for _, f := range files {
 		if !log.isFileChanged(f) {
 			fmt.Printf("  跳过(未变化): %s\n", f)
@@ -180,18 +181,21 @@ func runIngest(path string, cfg *config) {
 		}
 		chunks := chunkText(text, filepath.Base(f), cfg.MaxChunkChars, cfg.Overlap)
 		fmt.Printf("  %s: %d 段\n", f, len(chunks))
-		log.markImported(f, len(chunks))
+		changed = append(changed, changedFile{path: f, chunks: len(chunks)})
 		allChunks = append(allChunks, chunks...)
 	}
-	saveImportLog("import_log.json", log)
-	fmt.Printf("共 %d 段需要 embedding...\n", len(allChunks))
 
 	if len(allChunks) == 0 {
+		// 没有切片（含空文件）也要提交缓存，避免每次运行重复扫描同一文件。
+		commitImportLog(log, changed)
+		saveImportLog("import_log.json", log)
 		fmt.Println("没有新内容需要导入")
 		return
 	}
 
-	// Embedding
+	fmt.Printf("共 %d 段需要 embedding...\n", len(allChunks))
+
+	// Embedding（失败直接退出，不提交缓存，下次运行可原样重试）
 	for i := range allChunks {
 		fmt.Printf("  %d/%d\r", i+1, len(allChunks))
 		if cfg.LocalEmbed {
@@ -212,6 +216,10 @@ func runIngest(path string, cfg *config) {
 	} else {
 		ingestJSON(allChunks, cfg)
 	}
+
+	// 向量写入成功后才提交导入缓存；写入函数内部失败会 os.Exit，不会走到这里。
+	commitImportLog(log, changed)
+	saveImportLog("import_log.json", log)
 }
 
 func ingestQdrant(chunks []Chunk, cfg *config) {
@@ -255,18 +263,17 @@ func ingestQdrant(chunks []Chunk, cfg *config) {
 }
 
 func ingestJSON(chunks []Chunk, cfg *config) {
-	idx := loadIndex(cfg.IndexFile)
-	startID := len(idx.Chunks)
-	for i := range chunks {
-		chunks[i].ID = startID + i
+	dim := 0
+	if len(chunks) > 0 && len(chunks[0].Vector) > 0 {
+		dim = len(chunks[0].Vector)
 	}
-	idx.Chunks = append(idx.Chunks, chunks...)
-	if len(chunks) > 0 {
-		idx.Dimension = len(chunks[0].Vector)
+	total, sources, err := upsertChunksToIndex(cfg.IndexFile, chunks, dim, cfg.EmbedModel)
+	if err != nil {
+		fmt.Println("写入索引失败:", err)
+		os.Exit(1)
 	}
-	idx.Model = cfg.EmbedModel
-	saveIndex(cfg.IndexFile, idx)
-	fmt.Printf("完成: 共 %d 段向量已存入 %s\n", len(idx.Chunks), cfg.IndexFile)
+	fmt.Printf("完成: 本次 %d 段已按来源替换写入 %s（更新 %d 个来源，索引共 %d 段）\n",
+		len(chunks), cfg.IndexFile, sources, total)
 }
 
 // runSearch 只做检索并把片段打印出来，不调用 LLM，用于验证知识库召回
@@ -407,7 +414,10 @@ func loadIndex(path string) *Index {
 	return &idx
 }
 
-func saveIndex(path string, idx *Index) {
-	b, _ := json.MarshalIndent(idx, "", "  ")
-	os.WriteFile(path, b, 0644)
+func saveIndex(path string, idx *Index) error {
+	b, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0644)
 }
